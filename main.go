@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/alexflint/go-arg"
 	ics "github.com/arran4/golang-ical"
@@ -18,6 +19,7 @@ type config struct {
 	ScheduleURL   string `arg:"env:SCHEDULE_URL, -s, --schedule" help:"URL to the ical schedule" placeholder:"<url>" default:"https://pretalx.hackerhotel.nl/2025/schedule/export/schedule.ics"`
 	Token         string `arg:"required,env:TOKEN, -t, --token" help:"Authentication Token" placeholder:"<token>"`
 	ListenAddress string `arg:"env:LISTEN_ADDRESS, -l, --listen" help:"Port to listen on" placeholder:"<bind address>" default:"0.0.0.0:5000"`
+	DefaultTZ     string `arg:"env:DEFAULT_TZ, --timezone" help:"Default timezone for calendar events" placeholder:"<timezone>" default:"Europe/Amsterdam"`
 }
 
 var Config config
@@ -40,15 +42,30 @@ func downloadICal(url string) ([]byte, error) {
 }
 
 // filterICalByLocation filters events in an iCal data by location and creates a new calendar with those events
-func filterICalByLocation(icalData []byte, locationFilter string) (*ics.Calendar, error) {
+func filterICalByLocation(icalData []byte, locationFilter string, timezone string) (*ics.Calendar, error) {
 	cal, err := ics.ParseCalendar(strings.NewReader(string(icalData)))
 	if err != nil {
 		return nil, err
 	}
 
+	// Validate timezone
+	_, err = time.LoadLocation(timezone)
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone: %s", timezone)
+	}
+
 	newCal := ics.NewCalendar()
+	newCal.SetTzid(timezone)
+
 	for _, event := range cal.Events() {
 		if strings.Contains(event.GetProperty(ics.ComponentPropertyLocation).Value, locationFilter) {
+			// Convert event times to the specified timezone
+			if start := event.GetProperty(ics.ComponentPropertyDtStart); start != nil {
+				start.ICalParameters = map[string][]string{"TZID": {timezone}}
+			}
+			if end := event.GetProperty(ics.ComponentPropertyDtEnd); end != nil {
+				end.ICalParameters = map[string][]string{"TZID": {timezone}}
+			}
 			newCal.Components = append(newCal.Components, event)
 		}
 	}
@@ -68,7 +85,13 @@ func returnSingleLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fmt.Printf("returnSingleLocation: %s\n", location)
+	// Get timezone from query parameter, fallback to default
+	timezone := r.URL.Query().Get("timezone")
+	if timezone == "" {
+		timezone = Config.DefaultTZ
+	}
+
+	fmt.Printf("returnSingleLocation: %s (timezone: %s)\n", location, timezone)
 
 	icalData, err := downloadICal(Config.ScheduleURL)
 	if err != nil {
@@ -76,7 +99,7 @@ func returnSingleLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	newCal, err := filterICalByLocation(icalData, location)
+	newCal, err := filterICalByLocation(icalData, location, timezone)
 	if err != nil {
 		http.Error(w, "Failed to filter events: "+err.Error(), http.StatusInternalServerError)
 		return
